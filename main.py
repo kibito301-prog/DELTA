@@ -1,10 +1,11 @@
-"""Delta Bot: señales a Telegram y (opcional) órdenes en BingX."""
+"""Delta Bot: señales a Telegram y (opcional) órdenes en BingX. Vigila todas las monedas."""
 import asyncio
 import datetime as dt
 import html
 import json
 import logging
 import os
+import random
 import statistics
 import time
 
@@ -59,6 +60,7 @@ class Bot:
         self.blocked = {}          # símbolo -> vela en la que salió (no reentra)
         self.htf_cache = {}
         self.last_cycle = None
+        self.last_info = "aún ninguna"
         self.backtest_running = False
         self.coverage_warned = False
 
@@ -75,36 +77,40 @@ class Bot:
             self.htf_cache[sym] = (expected, closes)
         return closes
 
-    async def process(self, sym, bars):
+    async def evaluate(self, sym, bars):
+        """Gestiona la posición abierta. Si hay señal de entrada válida, devuelve el candidato.
+
+        Candidato = (fuerza, símbolo, lado, stop, vela, features). Se abre después, ordenados.
+        """
         cfg, i = self.cfg, len(bars) - 1
         b, pos = bars[i], self.state.open.get(sym)
         f = features(bars, i, cfg.params)
         if pos:
             if b.t <= pos["bar"]:
-                return
+                return None
             # El stop se vigila con el precio en vivo; esto cubre mechas entre dos consultas.
             if stop_crossed(pos["side"], b.h if pos["side"] == "SHORT" else b.l, pos["stop"]):
                 await self.close(sym, pos["stop"], "STOP", bar_t=b.t)
             elif f and exit_by_delta(pos["side"], bars, i, f):
                 await self.close(sym, b.c, "SALIR", f, bar_t=b.t)
-            return
+            return None
         if f is None or self.blocked.get(sym) == b.t:
-            return
+            return None
         if cfg.absorption and ((f.is_top and f.delta < 0) or (f.is_bot and f.delta > 0)):
             donde = "techo" if f.is_top and f.delta < 0 else "suelo"
             await self.tg.send(f"✖️ Absorción en {donde} · <b>{html.escape(sym)}</b> · delta {f.dpct:+.0f}%")
         sig = entry_side(bars, i, f, cfg.direction)
         if not sig or self.state.paused:
-            return
+            return None
         side, stop = sig
         dist = abs(stop - b.c) / b.c * 100
         if not cfg.stop_min_pct <= dist <= cfg.stop_max_pct:
             log.info("%s %s descartada: stop a %.2f%%", sym, side, dist)
-            return
+            return None
         if cfg.trend_filter and not trend_ok(side, await self.htf_closes(sym), cfg.trend_ema):
             log.info("%s %s descartada por tendencia %s", sym, side, cfg.trend_tf)
-            return
-        await self.open(sym, side, b, stop, f)
+            return None
+        return abs(f.dpct) * f.vol_ratio, sym, side, stop, b, f
 
     async def open(self, sym, side, bar, stop, f):
         cfg = self.cfg
@@ -180,23 +186,47 @@ class Bot:
 
     # ───────── Bucles ─────────
     async def cycle(self, expected_t):
+        t0 = time.time()
+        cands, st = [], {"skip": 0, "falta": 0, "full": 0}
+        full = set(self.state.open)                  # las posiciones abiertas se vigilan siempre
+        if self.cfg.absorption:
+            full |= set(self.symbols)
+        # Pocas monedas de WebSocket se traen enteras para medir cuántos trades llegan.
+        ws_syms = [s for s in self.symbols if not self.market.uses_binance(s) and s not in full]
+        full |= set(random.sample(ws_syms, min(5, len(ws_syms))))
+
         async def one(sym):
             try:
-                bars = await self.market.bars(sym, expected_t)
-                if not bars:
+                bars = await self.market.bars(sym, expected_t, full=sym in full)
+                if bars is not None and not bars:
                     await asyncio.sleep(2)
-                    bars = await self.market.bars(sym, expected_t)
-                if bars:
-                    await self.process(sym, bars)
-                else:
+                    bars = await self.market.bars(sym, expected_t, full=sym in full)
+                if bars is None:
+                    st["skip"] += 1
+                elif not bars:
+                    st["falta"] += 1
                     log.warning("%s: la vela cerrada aún no está disponible", sym)
+                else:
+                    st["full"] += 1
+                    c = await self.evaluate(sym, bars)
+                    if c:
+                        cands.append(c)
             except Exception:  # noqa: BLE001 - un símbolo no para el resto
                 log.exception("Error en %s", sym)
 
         await asyncio.gather(*(one(s) for s in sorted(set(self.symbols) | set(self.state.open))))
+        # Las más fuertes primero: con límite de posiciones se queda con las mejores.
+        cands.sort(key=lambda c: c[0], reverse=True)
+        if self.cfg.max_signals:
+            cands = cands[:self.cfg.max_signals]
+        for _, sym, side, stop, b, f in cands:
+            await self.open(sym, side, b, stop, f)
         self.last_cycle = time.time()
+        self.last_info = (f"{len(self.symbols)} monedas · {st['skip']} descartadas · "
+                          f"{st['full']} analizadas · {len(cands)} señales · {self.last_cycle - t0:.1f}s")
+        log.info("Vela %s: %s", expected_t, self.last_info)
         cov = self.market.coverage
-        if not self.coverage_warned and len(cov) >= 40 and statistics.median(cov) < 0.7:
+        if not self.coverage_warned and len(cov) >= 30 and statistics.median(cov) < 0.7:
             self.coverage_warned = True
             await self.tg.send("⚠️ Llegan pocos trades de BingX por WebSocket "
                                f"({statistics.median(cov) * 100:.0f}% del volumen): se pierden señales.")
@@ -244,9 +274,12 @@ class Bot:
 
     async def symbol_loop(self):
         while True:
-            await asyncio.sleep(6 * 3600)
+            await asyncio.sleep(max(300.0, self.cfg.refresh_h * 3600))
             try:
+                antes = len(self.symbols)
                 await self.refresh_symbols()
+                if len(self.symbols) != antes:
+                    log.info("Lista de monedas: %d → %d", antes, len(self.symbols))
             except Exception as e:  # noqa: BLE001
                 log.warning("No se actualizó la lista de monedas: %s", e)
 
@@ -260,7 +293,8 @@ class Bot:
             ago = "aún ninguna" if not self.last_cycle else f"hace {time.time() - self.last_cycle:.0f}s"
             await self.tg.send(
                 f"{'⏸ PAUSADO' if self.state.paused else '▶️ Activo'} · {self.cfg.tf} · "
-                f"{len(self.symbols)} monedas\nDato: {self.source}{extra}\nÚltima vela: {ago}\n"
+                f"{len(self.symbols)} monedas\nDato: {self.source}{extra}\n"
+                f"Última vela: {ago}\nÚltimo análisis: {self.last_info}\n"
                 f"{pos or 'Sin señales abiertas'}")
         elif cmd == "/stats":
             res = [c["r"] for c in self.state.closed]
@@ -282,7 +316,11 @@ class Bot:
 
     async def run_backtest(self):
         try:
-            syms = [s.replace("-", "") for s in self.symbols[:5]]
+            # El histórico viene de Binance: solo sirven las monedas que existen allí.
+            syms = [s.replace("-", "") for s in self.symbols if self.market.uses_binance(s)][:5]
+            if not syms:
+                await self.tg.send("Backtest no disponible: Binance no es accesible desde este servidor.")
+                return
             await self.tg.send("⏳ Backtest de 14 días en marcha (tarda unos minutos)…")
             text = await asyncio.to_thread(backtest.run, self.cfg, syms, 14)
             await self.tg.send(f"<pre>{html.escape(text)}</pre>")
@@ -307,9 +345,11 @@ async def main():
         await bot.refresh_symbols()
         if not bot.symbols:
             raise SystemExit("No hay símbolos válidos: revisa SYMBOLS")
+        n_bin = sum(market.uses_binance(s) for s in bot.symbols)
         await tg.send(
             f"🤖 <b>Delta Bot arrancado</b> · {cfg.tf} · dirección {cfg.direction}\n"
-            f"{len(bot.symbols)} monedas · Dato: {bot.source}\n"
+            f"{len(bot.symbols)} monedas ({cfg.symbols}) · Binance {n_bin} · WebSocket BingX "
+            f"{len(bot.symbols) - n_bin}\nDato: {bot.source}\n"
             f"Filtro {cfg.trend_tf} EMA{cfg.trend_ema}: {'sí' if cfg.trend_filter else 'no'}\n"
             f"Órdenes: {'ACTIVADAS' if cfg.auto_trade else 'desactivadas (solo señales)'}{account}")
         await asyncio.gather(market.flow.run(), bot.candle_loop(), bot.price_loop(),

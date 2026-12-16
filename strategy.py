@@ -78,6 +78,21 @@ def features(bars, i, p: Params):
     )
 
 
+def could_signal(delta, vol, sma, p: Params, direction: str) -> bool:
+    """Condición NECESARIA de entrada (delta fuerte y, si hay media, volumen).
+
+    Solo usa delta y volumen de la última vela, así que permite descartar una moneda
+    sin pedir sus velas de precio. Nunca descarta algo que entry_side aceptaría.
+    """
+    if delta is None or vol <= 0:
+        return False
+    if sma is not None and not (sma > 0 and vol >= sma * p.vol_mult):
+        return False
+    dpct = delta / vol * 100
+    return ((direction in ("short", "both") and dpct <= -p.thr)
+            or (direction in ("long", "both") and dpct >= p.thr))
+
+
 def entry_side(bars, i, f: Features, direction: str):
     """Devuelve ('SHORT'|'LONG', stop) o None."""
     b, prev = bars[i], bars[i - 1]

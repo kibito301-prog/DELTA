@@ -13,7 +13,24 @@ Port de "Delta 1m · Entrada y Salida" a Python, con entradas en velas de 3m.
    sobrevivan a los redeploys.
 5. En unos segundos llega "Delta Bot arrancado". Usa **una sola réplica**.
 
-Comandos: `/estado` `/stats` `/pausa` `/reanudar` `/backtest`
+Comandos: `/estado` (incluye el resumen del último análisis) `/stats` `/pausa` `/reanudar` `/backtest`
+
+## Todas las monedas de BingX
+`SYMBOLS=ALL` (por defecto) vigila todos los perpetuos USDT de BingX (sin TradFi) y
+actualiza la lista cada hora (`REFRESCO_MONEDAS_H`). Cada vela cerrada:
+
+1. **Binance** (si responde): 1 petición ligera por moneda. Las velas de BingX solo se piden
+   si la moneda tiene delta fuerte y volumen suficiente (condición necesaria de entrada), o si
+   tiene posición abierta. Las que no pueden dar señal no cuestan nada más.
+2. **WebSocket de BingX** (monedas que no están en Binance, o todas si Binance está bloqueado):
+   se reparte en conexiones de `WS_POR_CONEXION` monedas y el delta se mide sin peticiones.
+3. Las señales de la misma vela se ordenan por fuerza (|delta| × volumen relativo): con
+   `MAX_POSICIONES` se abren primero las mejores. `MAX_SENALES_VELA` limita cuántas se envían
+   (0 = todas).
+
+Opcionales: `VOL_MIN_USDT` (volumen 24h mínimo para vigilar una moneda), `MAX_MONEDAS` (tope),
+`BINGX_RPS` / `BINANCE_RPS` (peticiones por segundo; si hay HTTP 429 se pausa solo).
+La estrategia, los filtros y las salidas son exactamente los mismos.
 
 ## Estrategia
 | | SHORT (tu indicador) | LONG (espejo, `DIRECCION=both`) |

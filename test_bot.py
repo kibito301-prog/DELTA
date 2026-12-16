@@ -23,14 +23,14 @@ from telegram import Telegram  # noqa: E402
 TF = 180_000
 
 
-def serie(last_t):
+def serie(last_t, delta=-2400.0):
     """40 velas laterales + techo + vela roja con delta -80% y volumen x3."""
     out = []
     for i in range(40):
         t = last_t - (40 - i) * TF
         hi = 101.0 if i == 38 else 100.5 - (39 - i) * 0.001
         out.append(Bar(t, 100, hi, 99.5, 100, 1000, 0.0))
-    out.append(Bar(last_t, 100, 100.1, 99.0, 99.1, 3000, -2400.0))
+    out.append(Bar(last_t, 100, 100.1, 99.0, 99.1, 3000, delta))
     return out
 
 
@@ -42,6 +42,16 @@ class Fake:
         self.price = 99.1
         self.last_t = now_ms() // TF * TF - TF
         self.bars = serie(self.last_t)
+        self.syms = ["BTC-USDT"]
+        self.binance = ["BTCUSDT"]
+        self.deltas = {}                 # delta de la última vela por moneda (por defecto, sin delta)
+        self.kline_calls = []            # monedas pedidas a BingX en el marco de entrada
+
+    def bars_for(self, sym):
+        key = sym.replace("-USDT", "").replace("USDT", "")
+        if key == "BTC":
+            return self.bars
+        return serie(self.last_t, self.deltas.get(key, 0.0))
 
     async def handler(self, r):
         p = r.path
@@ -53,16 +63,21 @@ class Fake:
             if self.binance_status != 200:
                 return web.json_response({"msg": "restricted"}, status=self.binance_status)
             if p.endswith("exchangeInfo"):
-                return web.json_response({"symbols": [{"symbol": "BTCUSDT", "status": "TRADING"}]})
+                return web.json_response({"symbols": [{"symbol": s, "status": "TRADING"}
+                                                      for s in self.binance]})
             return web.json_response([[b.t, b.o, b.h, b.l, b.c, b.vol, 0, 0, 0,
-                                       (b.vol + b.delta) / 2] for b in self.bars])
+                                       (b.vol + b.delta) / 2] for b in self.bars_for(r.query["symbol"])])
         if p.endswith("contracts"):
-            return ok([{"symbol": "BTC-USDT", "status": 1, "apiStateOpen": "true", "pricePrecision": 2,
-                        "quantityPrecision": 3, "tradeMinQuantity": 0.001, "tradeMinUSDT": 2}])
+            return ok([{"symbol": s, "status": 1, "apiStateOpen": "true", "pricePrecision": 2,
+                        "quantityPrecision": 3, "tradeMinQuantity": 0.001, "tradeMinUSDT": 2}
+                       for s in self.syms])
         if p.endswith("quote/ticker"):
-            return ok([{"symbol": "BTC-USDT", "lastPrice": str(self.price), "quoteVolume": "1"}])
+            return ok([{"symbol": s, "lastPrice": str(self.price), "quoteVolume": str(1000 - i)}
+                       for i, s in enumerate(self.syms)])
         if p.endswith("klines"):
-            src = self.bars
+            src = self.bars_for(r.query["symbol"])
+            if r.query["interval"] != "15m":
+                self.kline_calls.append(r.query["symbol"])
             if r.query["interval"] == "15m":
                 step = 900_000
                 end = now_ms() // step * step - step
@@ -111,9 +126,10 @@ async def build(fake, tmp_path, **kw):
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
     url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+    kw.setdefault("symbols", "BTC-USDT")
     cfg = Config(tg_token="t", tg_chat="1", data_dir=str(tmp_path), bingx_url=url, bingx_demo_url=url,
-                 binance_url=url, telegram_url=url, symbols="BTC-USDT", api_key="k",
-                 secret_key=fake.secret, **kw)
+                 binance_url=url, telegram_url=url, api_key="k", secret_key=fake.secret,
+                 bingx_rps=1000, binance_rps=1000, **kw)
     cfg.validate()
     s = ClientSession()
     market, tg = Market(cfg, s), Telegram(cfg, s)
@@ -271,3 +287,127 @@ def test_backtest_corre():
     bars.append(Bar(TF * 1001, 99.1, 101.5, 99.0, 101.2, 1000, 0.0))   # salta el stop
     trades = backtest.simulate(bars, Config(), "3m", False)
     assert len(trades) == 1 and trades[0] < -1
+
+
+def test_prefiltro_no_descarta_nada_valido():
+    from strategy import could_signal, entry_side
+    p, bars = Params(), serie(TF * 100)
+    i = len(bars) - 1
+    f = features(bars, i, p)
+    assert entry_side(bars, i, f, "short") and could_signal(bars[i].delta, bars[i].vol, 1100, p, "short")
+    assert not could_signal(-100, 3000, 1100, p, "short")          # delta flojo
+    assert not could_signal(-2400, 1000, 1100, p, "short")         # volumen bajo la media
+    assert not could_signal(None, 3000, 1100, p, "short")
+    assert could_signal(2400, 3000, 1100, p, "both") and not could_signal(2400, 3000, 1100, p, "short")
+
+
+def test_todas_las_monedas_solo_pide_a_bingx_las_candidatas(tmp_path):
+    async def run():
+        fake = Fake()
+        fake.syms = ["BTC-USDT", "ETH-USDT", "SOL-USDT", "DOGE-USDT"]
+        fake.binance = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+        bot, done = await build(fake, tmp_path, symbols="ALL")
+        assert sorted(bot.symbols) == sorted(fake.syms)
+        assert bot.market.flow.symbols == {"DOGE-USDT"}        # solo la que no está en Binance
+        await bot.cycle(fake.last_t)
+        assert set(bot.state.open) == {"BTC-USDT"}
+        assert "ETH-USDT" not in fake.kline_calls and "SOL-USDT" not in fake.kline_calls
+        assert "BTC-USDT" in fake.kline_calls
+        assert "analizadas" in bot.last_info and "2 descartadas" in bot.last_info
+        await done()
+    asyncio.run(run())
+
+
+def test_filtros_de_lista_todas(tmp_path):
+    async def run():
+        fake = Fake()
+        fake.syms = ["BTC-USDT", "ETH-USDT", "SOL-USDT"]
+        bot, done = await build(fake, tmp_path, symbols="ALL", max_symbols=2)
+        assert bot.symbols == ["BTC-USDT", "ETH-USDT"]          # las de más volumen
+        bot2, done2 = await build(fake, tmp_path, symbols="ALL", min_vol_usdt=999.5)
+        assert bot2.symbols == ["BTC-USDT"]
+        await done()
+        await done2()
+    asyncio.run(run())
+
+
+def test_las_mas_fuertes_se_abren_primero(tmp_path):
+    async def run():
+        fake = Fake()
+        fake.syms = ["BTC-USDT", "ETH-USDT"]
+        fake.binance = ["BTCUSDT", "ETHUSDT"]
+        fake.deltas = {"ETH": -2800.0}                          # ETH -93% frente a BTC -80%
+        bot, done = await build(fake, tmp_path, symbols="ALL", auto_trade=True, max_positions=1)
+        await bot.cycle(fake.last_t)
+        assert len(fake.orders) == 1 and fake.orders[0]["symbol"] == "ETH-USDT"
+        assert set(bot.state.open) == {"BTC-USDT", "ETH-USDT"}
+        assert bot.state.open["ETH-USDT"]["real"] and not bot.state.open["BTC-USDT"]["real"]
+        await done()
+    asyncio.run(run())
+
+
+def test_max_senales_por_vela(tmp_path):
+    async def run():
+        fake = Fake()
+        fake.syms = ["BTC-USDT", "ETH-USDT"]
+        fake.binance = ["BTCUSDT", "ETHUSDT"]
+        fake.deltas = {"ETH": -2800.0}
+        bot, done = await build(fake, tmp_path, symbols="ALL", max_signals=1)
+        await bot.cycle(fake.last_t)
+        assert set(bot.state.open) == {"ETH-USDT"}
+        await done()
+    asyncio.run(run())
+
+
+def test_websocket_reparte_en_fragmentos():
+    async def run():
+        from market import TradeFlow
+        flow = TradeFlow(Config(ws_chunk=2), None)
+        await flow.set_symbols(["A", "B", "C", "D", "E"])
+        cuenta = {}
+        for i in flow.assign.values():
+            cuenta[i] = cuenta.get(i, 0) + 1
+        assert sorted(cuenta.values()) == [1, 2, 2]
+        hueco = flow.assign["A"]
+        await flow.set_symbols(["B", "C", "D", "E", "F"])        # sale A, entra F
+        assert "A" not in flow.assign and flow.assign["F"] == hueco
+    asyncio.run(run())
+
+
+def test_websocket_varias_conexiones():
+    async def run():
+        conexiones = []
+
+        async def ws_handler(r):
+            ws = web.WebSocketResponse()
+            await ws.prepare(r)
+            subs = []
+            conexiones.append(subs)
+            try:
+                while True:
+                    m = await ws.receive(timeout=1)
+                    if m.type != 1:
+                        break
+                    subs.append(json.loads(m.data)["dataType"])
+            except asyncio.TimeoutError:
+                pass
+            return ws
+
+        app = web.Application()
+        app.router.add_get("/ws", ws_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        async with ClientSession() as s:
+            market = Market(Config(bingx_ws=f"http://127.0.0.1:{port}/ws", ws_chunk=2), s)
+            await market.set_symbols(["A-USDT", "B-USDT", "C-USDT"])
+            task = asyncio.create_task(market.flow.run())
+            await asyncio.sleep(0.6)
+            assert len(conexiones) == 2
+            assert sorted(sum(conexiones, [])) == ["A-USDT@trade", "B-USDT@trade", "C-USDT@trade"]
+            task.cancel()
+            await asyncio.sleep(0.1)
+        await runner.cleanup()
+    asyncio.run(run())

@@ -31,8 +31,15 @@ class Config:
     tg_chat: str = field(default_factory=lambda: _s("TELEGRAM_CHAT_ID"))
 
     tf: str = field(default_factory=lambda: _s("TIMEFRAME", "3m").lower())
-    symbols: str = field(default_factory=lambda: _s("SYMBOLS", "TOP").upper())
-    top_n: int = field(default_factory=lambda: min(_i("TOP_N", 20), 100))
+    symbols: str = field(default_factory=lambda: _s("SYMBOLS", "ALL").upper())
+    top_n: int = field(default_factory=lambda: _i("TOP_N", 20))
+    max_symbols: int = field(default_factory=lambda: _i("MAX_MONEDAS", 0))          # 0 = sin tope
+    min_vol_usdt: float = field(default_factory=lambda: _f("VOL_MIN_USDT", 0.0))    # volumen 24h mínimo
+    max_signals: int = field(default_factory=lambda: _i("MAX_SENALES_VELA", 0))     # 0 = sin tope
+    refresh_h: float = field(default_factory=lambda: _f("REFRESCO_MONEDAS_H", 1.0))
+    ws_chunk: int = field(default_factory=lambda: _i("WS_POR_CONEXION", 100))
+    bingx_rps: float = field(default_factory=lambda: _f("BINGX_RPS", 10.0))
+    binance_rps: float = field(default_factory=lambda: _f("BINANCE_RPS", 30.0))
     data_source: str = field(default_factory=lambda: _s("DATA_SOURCE", "auto").lower())
     direction: str = field(default_factory=lambda: _s("DIRECCION", "short").lower())
 
@@ -73,6 +80,10 @@ class Config:
             err.append("Faltan TELEGRAM_BOT_TOKEN y/o TELEGRAM_CHAT_ID")
         if self.tf not in TF_MS or self.trend_tf not in TF_MS:
             err.append(f"TIMEFRAME / TF_TENDENCIA deben ser uno de {list(TF_MS)}")
+        if self.symbols == "TOP" and self.top_n < 1:
+            err.append("TOP_N debe ser al menos 1")
+        if self.ws_chunk < 1 or self.bingx_rps <= 0 or self.binance_rps <= 0:
+            err.append("WS_POR_CONEXION, BINGX_RPS y BINANCE_RPS deben ser positivos")
         if self.direction not in ("short", "long", "both"):
             err.append("DIRECCION debe ser short, long o both")
         if self.data_source not in ("auto", "binance", "bingx"):
